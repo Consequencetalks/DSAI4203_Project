@@ -28,37 +28,38 @@ def _print_fold_score(model_name: str, fold_id: int, score: float) -> None:
 
 def _prepare_xy(
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    test_df: pd.DataFrame | None,
     feature_cols: list[str],
     target_col: str,
-) -> tuple[pd.DataFrame, pd.DataFrame, np.ndarray]:
+) -> tuple[pd.DataFrame, pd.DataFrame | None, np.ndarray]:
     x_train = train_df[feature_cols].copy()
-    x_test = test_df[feature_cols].copy()
+    x_test = None if test_df is None else test_df[feature_cols].copy()
     y = train_df[target_col].astype("int8").to_numpy()
     return x_train, x_test, y
 
 
 def _prepare_catboost_inputs(
     x_train: pd.DataFrame,
-    x_test: pd.DataFrame,
+    x_test: pd.DataFrame | None,
     categorical_cols: list[str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """CatBoost expects plain Python string/object values for categorical columns."""
     x_train_cb = x_train.copy()
-    x_test_cb = x_test.copy()
+    x_test_cb = None if x_test is None else x_test.copy()
 
     for col in categorical_cols:
         if col not in x_train_cb.columns:
             continue
         x_train_cb[col] = x_train_cb[col].astype("string").fillna("missing").astype(str)
-        x_test_cb[col] = x_test_cb[col].astype("string").fillna("missing").astype(str)
+        if x_test_cb is not None:
+            x_test_cb[col] = x_test_cb[col].astype("string").fillna("missing").astype(str)
 
     return x_train_cb, x_test_cb
 
 
 def run_catboost_cv(
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    test_df: pd.DataFrame | None,
     feature_cols: list[str],
     categorical_cols: list[str],
     target_col: str = TARGET,
@@ -90,7 +91,7 @@ def run_catboost_cv(
     )
 
     oof_pred = np.zeros(len(train_df), dtype=np.float32)
-    test_pred = np.zeros(len(test_df), dtype=np.float32)
+    test_pred = np.zeros(0 if test_df is None else len(test_df), dtype=np.float32)
     fold_scores: list[float] = []
 
     for fold_id, (train_idx, valid_idx) in enumerate(splitter.split(x_train, y), start=1):
@@ -112,7 +113,8 @@ def run_catboost_cv(
 
         valid_pred = model.predict_proba(x_fold_valid)[:, 1]
         oof_pred[valid_idx] = valid_pred
-        test_pred += model.predict_proba(x_test)[:, 1] / n_splits
+        if x_test is not None:
+            test_pred += model.predict_proba(x_test)[:, 1] / n_splits
 
         score = auc_score(y_fold_valid, valid_pred)
         fold_scores.append(score)
@@ -125,7 +127,7 @@ def run_catboost_cv(
 
 def run_lgb_cv(
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    test_df: pd.DataFrame | None,
     feature_cols: list[str],
     categorical_cols: list[str],
     target_col: str = TARGET,
@@ -158,7 +160,7 @@ def run_lgb_cv(
     )
 
     oof_pred = np.zeros(len(train_df), dtype=np.float32)
-    test_pred = np.zeros(len(test_df), dtype=np.float32)
+    test_pred = np.zeros(0 if test_df is None else len(test_df), dtype=np.float32)
     fold_scores: list[float] = []
 
     for fold_id, (train_idx, valid_idx) in enumerate(splitter.split(x_train, y), start=1):
@@ -183,7 +185,8 @@ def run_lgb_cv(
 
         valid_pred = model.predict_proba(x_fold_valid)[:, 1]
         oof_pred[valid_idx] = valid_pred
-        test_pred += model.predict_proba(x_test)[:, 1] / n_splits
+        if x_test is not None:
+            test_pred += model.predict_proba(x_test)[:, 1] / n_splits
 
         score = auc_score(y_fold_valid, valid_pred)
         fold_scores.append(score)
@@ -197,7 +200,7 @@ def run_lgb_cv(
 
 def run_xgb_cv(
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    test_df: pd.DataFrame | None,
     feature_cols: list[str],
     categorical_cols: list[str],
     target_col: str = TARGET,
@@ -232,7 +235,7 @@ def run_xgb_cv(
     )
 
     oof_pred = np.zeros(len(train_df), dtype=np.float32)
-    test_pred = np.zeros(len(test_df), dtype=np.float32)
+    test_pred = np.zeros(0 if test_df is None else len(test_df), dtype=np.float32)
     fold_scores: list[float] = []
 
     for fold_id, (train_idx, valid_idx) in enumerate(splitter.split(x_train, y), start=1):
@@ -251,7 +254,8 @@ def run_xgb_cv(
 
         valid_pred = model.predict_proba(x_fold_valid)[:, 1]
         oof_pred[valid_idx] = valid_pred
-        test_pred += model.predict_proba(x_test)[:, 1] / n_splits
+        if x_test is not None:
+            test_pred += model.predict_proba(x_test)[:, 1] / n_splits
 
         score = auc_score(y_fold_valid, valid_pred)
         fold_scores.append(score)

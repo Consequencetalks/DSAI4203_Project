@@ -40,19 +40,23 @@ def get_feature_lists(
 
 def encode_categorical_features(
     train_df: pd.DataFrame,
-    test_df: pd.DataFrame,
+    test_df: pd.DataFrame | None,
     categorical_cols: list[str],
-) -> tuple[pd.DataFrame, pd.DataFrame]:
+) -> tuple[pd.DataFrame, pd.DataFrame | None]:
     """Encode categorical columns with shared integer codes across train and test."""
     train_encoded = train_df.copy()
-    test_encoded = test_df.copy()
+    test_encoded = None if test_df is None else test_df.copy()
 
     for col in categorical_cols:
-        combined = pd.concat([train_encoded[col], test_encoded[col]], axis=0).astype("string")
+        series_list = [train_encoded[col]]
+        if test_encoded is not None:
+            series_list.append(test_encoded[col])
+        combined = pd.concat(series_list, axis=0).astype("string")
         categories = pd.Index(combined.dropna().unique())
         dtype = pd.CategoricalDtype(categories=categories, ordered=False)
 
         train_encoded[col] = train_encoded[col].astype(dtype).cat.codes.astype("int32")
-        test_encoded[col] = test_encoded[col].astype(dtype).cat.codes.astype("int32")
+        if test_encoded is not None:
+            test_encoded[col] = test_encoded[col].astype(dtype).cat.codes.astype("int32")
 
     return train_encoded, test_encoded

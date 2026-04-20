@@ -96,10 +96,56 @@ def load_experiment_log() -> pd.DataFrame:
     return pd.read_csv(path)
 
 
+def parse_params_field(value: Any) -> dict[str, Any]:
+    if isinstance(value, dict):
+        return value
+    if value is None or (isinstance(value, float) and pd.isna(value)):
+        return {}
+    if isinstance(value, str):
+        return json.loads(value)
+    raise TypeError(f"Unsupported params field type: {type(value)!r}")
+
+
+def deduplicate_experiment_log(log_df: pd.DataFrame) -> pd.DataFrame:
+    if log_df.empty:
+        return log_df.copy()
+
+    dedup_cols = ["stage", "model_name", "model_family", "feature_set", "mean_score", "params"]
+    return (
+        log_df.drop_duplicates(subset=dedup_cols, keep="last")
+        .sort_values(["mean_score", "timestamp_utc"], ascending=[False, False])
+        .reset_index(drop=True)
+    )
+
+
+def get_best_experiment(
+    model_family: str | None = None,
+    feature_set: str | None = None,
+    stage: str | None = None,
+    model_name_prefix: str | None = None,
+) -> pd.Series | None:
+    log_df = deduplicate_experiment_log(load_experiment_log())
+
+    if model_family is not None:
+        log_df = log_df.loc[log_df["model_family"] == model_family]
+    if feature_set is not None:
+        log_df = log_df.loc[log_df["feature_set"] == feature_set]
+    if stage is not None:
+        log_df = log_df.loc[log_df["stage"] == stage]
+    if model_name_prefix is not None:
+        log_df = log_df.loc[log_df["model_name"].str.startswith(model_name_prefix)]
+
+    if log_df.empty:
+        return None
+
+    best_row = log_df.iloc[0].copy()
+    best_row["params_dict"] = parse_params_field(best_row["params"])
+    return best_row
+
+
 def load_oof_predictions(model_name: str) -> pd.DataFrame:
     return pd.read_csv(OOF_DIR / f"{model_name}.csv")
 
 
 def load_test_predictions(model_name: str) -> pd.DataFrame:
     return pd.read_csv(TEST_PRED_DIR / f"{model_name}.csv")
-

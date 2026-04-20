@@ -57,3 +57,25 @@ def add_engineered_features(
 
     new_cols = [col for col in train_fe.columns if col not in train_df.columns]
     return train_fe, test_fe, new_cols
+
+
+def build_feature_set(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame | None = None,
+    feature_set: str = "raw",
+) -> tuple[pd.DataFrame, pd.DataFrame | None, list[str]]:
+    """Build a named feature set while keeping the calling code compact."""
+    feature_set = feature_set.lower()
+
+    if feature_set == "raw":
+        train_out = train_df.copy()
+        test_out = None if test_df is None else test_df.copy()
+        return train_out, test_out, []
+
+    if feature_set == "feature_v1":
+        train_out = _apply_feature_block(train_df)
+        test_out = None if test_df is None else _apply_feature_block(test_df)
+        new_cols = [col for col in train_out.columns if col not in train_df.columns]
+        return train_out, test_out, new_cols
+
+    raise ValueError(f"Unsupported feature_set: {feature_set}")

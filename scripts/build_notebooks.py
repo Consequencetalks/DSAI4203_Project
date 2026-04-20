@@ -677,10 +677,406 @@ print(f"Saved submission to: {submission_path}")
     write_notebook("05_ensemble_and_submission.ipynb", cells)
 
 
+def build_lgb_tuning_notebook() -> None:
+    cells = [
+        md_cell(
+            """
+            # 06 LightGBM Tuning
+
+            Goals:
+            - Tune the strongest single model first: `LightGBM`.
+            - Run a resumable Optuna study on a stratified sample.
+            - Refit the best params on the full training set and save OOF/test probabilities.
+
+            Recommended order:
+            1. Run a coarse search on `raw` features.
+            2. Inspect the top trials.
+            3. Refit the best trial on full 5-fold CV.
+
+            Expected runtime:
+            - Coarse search, 20 trials, 300k rows, 3-fold: `40-90 minutes`
+            - Full refit, 5-fold: `10-25 minutes`
+            """
+        ),
+        code_cell(
+            COMMON_SETUP
+            + """
+import importlib
+import inspect
+import optuna
+import pandas as pd
+
+import src.config as config
+import src.data_utils as data_utils
+import src.io_utils as io_utils
+import src.trainers as trainers
+import src.tuning as tuning
+
+for module in [config, data_utils, io_utils, trainers, tuning]:
+    importlib.reload(module)
+
+SEED = config.SEED
+TARGET = config.TARGET
+
+print("Using trainers from:", inspect.getsourcefile(trainers.run_lgb_cv))
+print("Using tuning from:", inspect.getsourcefile(tuning.prepare_feature_bundle))
+"""
+        ),
+        code_cell(
+            """
+FEATURE_SET_NAME = "raw"
+SEARCH_MODE = "coarse"
+TUNE_SAMPLE_SIZE = 300_000
+TUNE_N_SPLITS = 3
+FULL_N_SPLITS = 5
+N_TRIALS = 20
+EARLY_STOPPING_ROUNDS = 200
+STUDY_NAME = f"lightgbm_{FEATURE_SET_NAME}_{SEARCH_MODE}"
+STORAGE_NAME = f"{STUDY_NAME}.sqlite3"
+
+train_df, test_df, _ = data_utils.load_data()
+
+baseline_row = io_utils.get_best_experiment(model_family="lightgbm", feature_set=FEATURE_SET_NAME)
+if baseline_row is not None:
+    display(pd.DataFrame([baseline_row.drop(labels=["params_dict"])]))
+    print("Baseline params:", baseline_row["params_dict"])
+"""
+        ),
+        code_cell(
+            """
+tune_train_df = tuning.stratified_sample_df(
+    train_df=train_df,
+    target_col=TARGET,
+    sample_size=TUNE_SAMPLE_SIZE,
+    seed=SEED,
+)
+
+tune_bundle = tuning.prepare_feature_bundle(
+    train_df=tune_train_df,
+    test_df=None,
+    feature_set=FEATURE_SET_NAME,
+)
+full_bundle = tuning.prepare_feature_bundle(
+    train_df=train_df,
+    test_df=test_df,
+    feature_set=FEATURE_SET_NAME,
+)
+
+print("Tune rows:", len(tune_bundle["train_df"]))
+print("Full rows:", len(full_bundle["train_df"]))
+print("Feature count:", len(full_bundle["feature_cols"]))
+print("Categorical columns:", full_bundle["categorical_cols"])
+"""
+        ),
+        code_cell(
+            """
+# Expected runtime: 40-90 minutes for the default settings.
+study = tuning.create_optuna_study(
+    study_name=STUDY_NAME,
+    storage_name=STORAGE_NAME,
+    direction="maximize",
+    seed=SEED,
+)
+
+def objective(trial: optuna.trial.Trial) -> float:
+    trial_params = tuning.suggest_lgb_params(trial, mode=SEARCH_MODE)
+    _, _, fold_scores, mean_score = trainers.run_lgb_cv(
+        train_df=tune_bundle["train_df"],
+        test_df=None,
+        feature_cols=tune_bundle["feature_cols"],
+        categorical_cols=tune_bundle["categorical_cols"],
+        target_col=TARGET,
+        params=trial_params,
+        n_splits=TUNE_N_SPLITS,
+        seed=SEED,
+        verbose_eval=0,
+        early_stopping_rounds=EARLY_STOPPING_ROUNDS,
+        model_name=f"lightgbm_optuna_trial_{trial.number}",
+    )
+    trial.set_user_attr("fold_scores", fold_scores)
+    return mean_score
+
+study.optimize(objective, n_trials=N_TRIALS, show_progress_bar=True)
+
+trials_df = tuning.study_trials_frame(study)
+display(trials_df.head(10))
+print("Best trial:", study.best_trial.number)
+print("Best sample CV AUC:", round(study.best_value, 9))
+print("Best params:", study.best_trial.params)
+"""
+        ),
+        code_cell(
+            """
+# Expected runtime: 10-25 minutes on full 5-fold CV.
+best_params = dict(study.best_trial.params)
+model_name = f"lightgbm_tuned_{FEATURE_SET_NAME}_{SEARCH_MODE}"
+
+oof_pred, test_pred, fold_scores, mean_score = trainers.run_lgb_cv(
+    train_df=full_bundle["train_df"],
+    test_df=full_bundle["test_df"],
+    feature_cols=full_bundle["feature_cols"],
+    categorical_cols=full_bundle["categorical_cols"],
+    target_col=TARGET,
+    params=best_params,
+    n_splits=FULL_N_SPLITS,
+    seed=SEED,
+    verbose_eval=200,
+    early_stopping_rounds=EARLY_STOPPING_ROUNDS,
+    model_name=model_name,
+)
+
+io_utils.save_oof(model_name, full_bundle["train_df"][config.ID_COL], full_bundle["train_df"][TARGET], oof_pred)
+io_utils.save_test_pred(model_name, full_bundle["test_df"][config.ID_COL], test_pred)
+io_utils.append_experiment_log(
+    stage="tuning_full",
+    model_name=model_name,
+    model_family="lightgbm",
+    feature_set=FEATURE_SET_NAME,
+    fold_scores=fold_scores,
+    mean_score=mean_score,
+    params=best_params,
+)
+
+comparison_rows = []
+if baseline_row is not None:
+    comparison_rows.append(
+        {"model_name": baseline_row["model_name"], "oof_auc": baseline_row["mean_score"]}
+    )
+comparison_rows.append({"model_name": model_name, "oof_auc": mean_score})
+display(pd.DataFrame(comparison_rows).sort_values("oof_auc", ascending=False))
+"""
+        ),
+    ]
+    write_notebook("06_lgb_tuning.ipynb", cells)
+
+
+def build_seed_blend_notebook() -> None:
+    cells = [
+        md_cell(
+            """
+            # 07 Seed Ensemble And Stronger Blend
+
+            Goals:
+            - Train multiple seeds for the strongest model family.
+            - Keep every seed run as its own OOF/test file.
+            - Blend the strongest LightGBM, CatBoost, and XGBoost variants with a small grid search.
+
+            Recommended order:
+            1. Run the LightGBM seed cell.
+            2. Optionally run the CatBoost seed cell.
+            3. Blend the best candidates and save a stronger submission.
+
+            Expected runtime:
+            - 3 LightGBM seeds: `25-60 minutes`
+            - 2 CatBoost seeds: `40-90 minutes`
+            - Blend search and submission: `3-8 minutes`
+            """
+        ),
+        code_cell(
+            COMMON_SETUP
+            + """
+import importlib
+import pandas as pd
+
+import src.blend_utils as blend_utils
+import src.config as config
+import src.data_utils as data_utils
+import src.io_utils as io_utils
+import src.trainers as trainers
+import src.tuning as tuning
+
+for module in [blend_utils, config, data_utils, io_utils, trainers, tuning]:
+    importlib.reload(module)
+
+TARGET = config.TARGET
+"""
+        ),
+        code_cell(
+            """
+FEATURE_SET_NAME = "raw"
+LIGHTGBM_SEEDS = [42, 2024, 3407]
+CATBOOST_SEEDS = [42, 2024]
+BLEND_GRID_STEP = 0.05
+
+train_df, test_df, sample_submission = data_utils.load_data()
+feature_bundle = tuning.prepare_feature_bundle(
+    train_df=train_df,
+    test_df=test_df,
+    feature_set=FEATURE_SET_NAME,
+)
+
+best_lgb_row = io_utils.get_best_experiment(model_family="lightgbm", feature_set=FEATURE_SET_NAME)
+best_cat_row = io_utils.get_best_experiment(model_family="catboost", feature_set=FEATURE_SET_NAME)
+best_xgb_row = io_utils.get_best_experiment(model_family="xgboost", feature_set=FEATURE_SET_NAME)
+
+if best_lgb_row is None or best_cat_row is None or best_xgb_row is None:
+    raise ValueError("Need at least one saved experiment for each family before seed blending.")
+
+display(
+    pd.DataFrame(
+        [
+            best_lgb_row.drop(labels=["params_dict"]),
+            best_cat_row.drop(labels=["params_dict"]),
+            best_xgb_row.drop(labels=["params_dict"]),
+        ]
+    )
+)
+"""
+        ),
+        code_cell(
+            """
+TRAINER_MAP = {
+    "lightgbm": trainers.run_lgb_cv,
+    "catboost": trainers.run_catboost_cv,
+    "xgboost": trainers.run_xgb_cv,
+}
+
+def run_seed_family(family: str, seeds: list[int], base_params: dict, force: bool = False) -> pd.DataFrame:
+    runner = TRAINER_MAP[family]
+    results = []
+
+    for seed in seeds:
+        model_name = f"{family}_{FEATURE_SET_NAME}_seed{seed}"
+        oof_path = config.OOF_DIR / f"{model_name}.csv"
+        test_path = config.TEST_PRED_DIR / f"{model_name}.csv"
+
+        if not force and oof_path.exists() and test_path.exists():
+            print(f"Skipping {model_name}: existing files found.")
+            logged_row = io_utils.get_best_experiment(model_name_prefix=model_name)
+            if logged_row is not None:
+                results.append(
+                    {
+                        "model_name": model_name,
+                        "seed": seed,
+                        "oof_auc": logged_row["mean_score"],
+                        "status": "existing",
+                    }
+                )
+            continue
+
+        params = dict(base_params)
+        if family == "lightgbm":
+            params["random_state"] = seed
+        elif family == "catboost":
+            params["random_seed"] = seed
+        else:
+            params["random_state"] = seed
+
+        oof_pred, test_pred, fold_scores, mean_score = runner(
+            train_df=feature_bundle["train_df"],
+            test_df=feature_bundle["test_df"],
+            feature_cols=feature_bundle["feature_cols"],
+            categorical_cols=feature_bundle["categorical_cols"],
+            target_col=TARGET,
+            params=params,
+            model_name=model_name,
+        )
+
+        io_utils.save_oof(model_name, feature_bundle["train_df"][config.ID_COL], feature_bundle["train_df"][TARGET], oof_pred)
+        io_utils.save_test_pred(model_name, feature_bundle["test_df"][config.ID_COL], test_pred)
+        io_utils.append_experiment_log(
+            stage="seed_ensemble",
+            model_name=model_name,
+            model_family=family,
+            feature_set=FEATURE_SET_NAME,
+            fold_scores=fold_scores,
+            mean_score=mean_score,
+            params=params,
+        )
+        results.append({"model_name": model_name, "seed": seed, "oof_auc": mean_score, "status": "trained"})
+
+    return pd.DataFrame(results).sort_values("oof_auc", ascending=False)
+"""
+        ),
+        code_cell(
+            """
+# Expected runtime: 25-60 minutes for 3 LightGBM seeds.
+lightgbm_seed_results = run_seed_family(
+    family="lightgbm",
+    seeds=LIGHTGBM_SEEDS,
+    base_params=best_lgb_row["params_dict"],
+    force=False,
+)
+display(lightgbm_seed_results)
+"""
+        ),
+        code_cell(
+            """
+# Expected runtime: 40-90 minutes for 2 CatBoost seeds. Optional.
+catboost_seed_results = run_seed_family(
+    family="catboost",
+    seeds=CATBOOST_SEEDS,
+    base_params=best_cat_row["params_dict"],
+    force=False,
+)
+display(catboost_seed_results)
+"""
+        ),
+        code_cell(
+            """
+# Expected runtime: 3-8 minutes.
+log_df = io_utils.deduplicate_experiment_log(io_utils.load_experiment_log())
+
+candidate_models = [
+    best_lgb_row["model_name"],
+    best_cat_row["model_name"],
+    best_xgb_row["model_name"],
+]
+
+extra_lightgbm = (
+    log_df.loc[log_df["model_name"].str.startswith(f"lightgbm_{FEATURE_SET_NAME}_seed")]
+    .sort_values("mean_score", ascending=False)
+    .head(1)["model_name"]
+    .tolist()
+)
+candidate_models.extend(extra_lightgbm)
+candidate_models = list(dict.fromkeys(candidate_models))
+
+print("Candidate models:", candidate_models)
+
+oof_merged = blend_utils.merge_prediction_frames(candidate_models, kind="oof")
+test_merged = blend_utils.merge_prediction_frames(candidate_models, kind="test")
+pred_cols = [col for col in oof_merged.columns if col not in {"id", "y_true"}]
+
+display(oof_merged[pred_cols].corr())
+
+best_weight_map, best_score = blend_utils.grid_search_weights(
+    y_true=oof_merged["y_true"],
+    pred_df=oof_merged[pred_cols],
+    step=BLEND_GRID_STEP,
+)
+
+best_single_score = max(
+    io_utils.get_best_experiment(model_name_prefix=model_name)["mean_score"]
+    for model_name in candidate_models
+)
+
+print("Best weights:", best_weight_map)
+print("Blend OOF AUC:", round(best_score, 9))
+print("Best single-model AUC:", round(best_single_score, 9))
+"""
+        ),
+        code_cell(
+            """
+if best_score < best_single_score:
+    raise ValueError("Blend did not beat the best single model. Adjust candidate models before submitting.")
+
+final_test_pred = blend_utils.weighted_average(test_merged[pred_cols], best_weight_map)
+submission_name = f"seed_blend_{FEATURE_SET_NAME}"
+submission_path = io_utils.save_submission(submission_name, sample_submission, final_test_pred)
+print("Saved submission to:", submission_path)
+"""
+        ),
+    ]
+    write_notebook("07_seed_ensemble_and_blend.ipynb", cells)
+
+
 if __name__ == "__main__":
     build_eda_notebook()
     build_catboost_notebook()
     build_lgb_xgb_notebook()
     build_feature_notebook()
     build_ensemble_notebook()
+    build_lgb_tuning_notebook()
+    build_seed_blend_notebook()
     print(f"Notebook files written to: {NOTEBOOK_DIR}")
